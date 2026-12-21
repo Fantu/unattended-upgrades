@@ -99,6 +99,7 @@ KEPT_PACKAGES_MAILED_FILE = "var/lib/unattended-upgrades/kept-back-mailed"
 MAIL_BINARY = "/usr/bin/mail"
 SENDMAIL_BINARY = "/usr/sbin/sendmail"
 USERS = "/usr/bin/users"
+UTMP_FILE = "/var/run/utmp"
 
 
 DISTRO_CODENAME: str = ""
@@ -184,6 +185,8 @@ logged_msgs: collections.abc.Set[str] = set()
 
 # keep the NetworkManager D-Bus query short so a slow NM never blocks long
 METERED_DBUS_TIMEOUT_MSEC = 2000
+# same for the logind queries about the logged in users
+LOGIND_DBUS_TIMEOUT_SEC = 2
 
 POWER_SUPPLY_DIR = "/sys/class/power_supply"
 DEFAULT_MIN_BATTERY_LEVEL = 40
@@ -2327,13 +2330,62 @@ def _setup_logging(options: Options) -> StringIO | None:
     return mem_log
 
 
+def logind_logged_in_users() -> set[str] | None:
+    """Return the users with an open login session (on a seat, a tty or
+       over ssh) according to logind, or None if logind cannot be asked
+    """
+    try:
+        import dbus
+    except ImportError:
+        return None
+    users = set()
+    try:
+        bus = dbus.SystemBus()
+        manager = dbus.Interface(
+            bus.get_object("org.freedesktop.login1",
+                           "/org/freedesktop/login1", introspect=False),
+            "org.freedesktop.login1.Manager")
+        for _id, _uid, name, seat, path in manager.ListSessions(
+                timeout=LOGIND_DBUS_TIMEOUT_SEC):
+            props = dbus.Interface(
+                bus.get_object("org.freedesktop.login1", path,
+                               introspect=False),
+                dbus.PROPERTIES_IFACE).GetAll(
+                    "org.freedesktop.login1.Session",
+                    timeout=LOGIND_DBUS_TIMEOUT_SEC)
+            # like GNU who/users: "user" classes, with a seat or a tty
+            # (ssh sessions are "tty" sessions without a tty), but not
+            # the sessions that are closing after a logout
+            if (not str(props.get("Class", "")).startswith("user")
+                    or props.get("State") == "closing"):
+                continue
+            if seat or props.get("TTY") or props.get("Type") == "tty":
+                users.add(str(name))
+    except dbus.exceptions.DBusException:
+        return None
+    return users
+
+
 def logged_in_users() -> tuple[collections.abc.Set[str], collections.abc.Set[str]]:
     """Return a list of logged in users"""
     # the "users" command always returns a single line with:
     # "user1, user1, user2"
-    users = subprocess.check_output(
-        USERS, universal_newlines=True).rstrip('\n')
-    allusers = set(users.split())
+    try:
+        users = subprocess.check_output(
+            USERS, universal_newlines=True).rstrip('\n')
+    except (OSError, subprocess.CalledProcessError) as e:
+        logind_users = logind_logged_in_users()
+        if logind_users is None:
+            raise
+        logging.warning("Running %s failed (%s), using the logind "
+                        "sessions", USERS, e)
+        allusers = logind_users
+    else:
+        allusers = set(users.split())
+        # without utmp, some "users" implementations miss the ssh sessions
+        # that logind knows about (uutils/coreutils#16749)
+        if not os.path.exists(UTMP_FILE):
+            allusers |= logind_logged_in_users() or set()
     sysusers = set()
     for user in allusers:
         try:

@@ -3,6 +3,8 @@
 import datetime
 import logging
 import os
+import sys
+import types
 import unittest
 import subprocess
 from unittest.mock import patch
@@ -175,12 +177,114 @@ class RebootTestCase(TestBase):
                                      stderr=subprocess.STDOUT)
 
     @patch("subprocess.call")
-    def test_logged_in_users(self, mock_call):
+    @patch("unattended_upgrade.logind_logged_in_users", return_value=None)
+    def test_logged_in_users(self, mock_logind, mock_call):
         # some pgm that always output a word
         unattended_upgrade.USERS = ["/bin/date", "+%Y %Y %Y"]
         allusers, sysusers = unattended_upgrade.logged_in_users()
         today = datetime.date.today()
         self.assertEqual(allusers, set([today.strftime("%Y")]))
+
+    @patch("unattended_upgrade.USERS", ["/bin/echo", "alice alice"])
+    @patch("unattended_upgrade.logind_logged_in_users",
+           return_value={"bob", "lightdm"})
+    def test_logged_in_users_adds_logind(self, mock_logind):
+        uids = {"alice": 1000, "bob": 1001, "lightdm": 120}
+        with patch("pwd.getpwnam", side_effect=lambda n:
+                   types.SimpleNamespace(pw_uid=uids[n])):
+            # with utmp "users" is enough, logind is not asked
+            with patch("unattended_upgrade.UTMP_FILE", self.tempdir):
+                allusers, sysusers = unattended_upgrade.logged_in_users()
+            self.assertEqual(allusers, {"alice"})
+            mock_logind.assert_not_called()
+            # without utmp the logind sessions are added
+            with patch("unattended_upgrade.UTMP_FILE",
+                       os.path.join(self.tempdir, "no-utmp")):
+                allusers, sysusers = unattended_upgrade.logged_in_users()
+        self.assertEqual(allusers, {"alice", "bob", "lightdm"})
+        self.assertEqual(sysusers, {"lightdm"})
+
+    @patch("unattended_upgrade.USERS", "/nonexistent/users")
+    def test_logged_in_users_failing_users(self):
+        with patch("unattended_upgrade.logind_logged_in_users",
+                   return_value={"bob"}):
+            with self.assertLogs(level="WARNING"):
+                allusers, sysusers = unattended_upgrade.logged_in_users()
+        self.assertEqual(allusers, {"bob"})
+        # nothing known about the users: fail as before
+        with patch("unattended_upgrade.logind_logged_in_users",
+                   return_value=None):
+            with self.assertRaises(FileNotFoundError):
+                unattended_upgrade.logged_in_users()
+
+    def test_logind_logged_in_users(self):
+        sessions = {
+            # graphical login
+            "1": ("alice", "seat0", {"Class": "user", "State": "active",
+                                     "TTY": "", "Type": "x11"}),
+            # systemd --user of alice
+            "2": ("alice", "", {"Class": "manager", "State": "active",
+                                "TTY": "", "Type": "unspecified"}),
+            # ssh: a "tty" session without a tty
+            "3": ("bob", "", {"Class": "user", "State": "online",
+                              "TTY": "", "Type": "tty"}),
+            # console login
+            "4": ("root", "", {"Class": "user-early", "State": "active",
+                               "TTY": "tty1", "Type": "tty"}),
+            # display manager greeter
+            "5": ("lightdm", "seat0", {"Class": "greeter",
+                                       "State": "online", "TTY": "",
+                                       "Type": "x11"}),
+            # ssh session of a user who logged out, processes left behind
+            "6": ("carol", "", {"Class": "user", "State": "closing",
+                                "TTY": "", "Type": "tty"}),
+            # neither seat nor tty
+            "7": ("dave", "", {"Class": "user", "State": "online",
+                               "TTY": "", "Type": "unspecified"}),
+        }
+        with patch.dict(sys.modules, {"dbus": make_fake_dbus(sessions)}):
+            self.assertEqual(unattended_upgrade.logind_logged_in_users(),
+                             {"alice", "bob", "root"})
+        with patch.dict(sys.modules,
+                        {"dbus": make_fake_dbus(sessions, no_bus=True)}):
+            self.assertIsNone(unattended_upgrade.logind_logged_in_users())
+        with patch.dict(sys.modules, {"dbus": None}):
+            self.assertIsNone(unattended_upgrade.logind_logged_in_users())
+
+
+def make_fake_dbus(sessions, no_bus=False):
+    """ a dbus module that answers the logind calls with the given
+        {id: (user, seat, session properties)}
+    """
+    class DBusException(Exception):
+        pass
+
+    class Bus:
+        def get_object(self, name, path, introspect=True):
+            return path
+
+    def SystemBus():
+        if no_bus:
+            raise DBusException("no system bus")
+        return Bus()
+
+    class Interface:
+        def __init__(self, path, iface):
+            self.path = path
+
+        def ListSessions(self, timeout):
+            return [(sid, 1000, user, seat, "/session/" + sid)
+                    for sid, (user, seat, _) in sessions.items()]
+
+        def GetAll(self, iface, timeout):
+            return sessions[self.path.rsplit("/", 1)[1]][2]
+
+    fake = types.ModuleType("dbus")
+    fake.exceptions = types.SimpleNamespace(DBusException=DBusException)
+    fake.PROPERTIES_IFACE = "org.freedesktop.DBus.Properties"
+    fake.SystemBus = SystemBus
+    fake.Interface = Interface
+    return fake
 
 
 if __name__ == "__main__":
