@@ -280,11 +280,13 @@ Supported Options Reference
 * `Unattended-Upgrade::AutoFixInterruptedDpkg` - boolean (default:True)
  
  Run `dpkg --force-confold --configure -a` if an unclean dpkg state is
- detected. This defaults to true to ensure that updates get installed
- even when the system got interrupted during a previous run. It is not
- done with `--dry-run` or `--download-only`, nor while another package
- manager holds the dpkg frontend lock. With `InstallOnShutdown` it is
- left to the run at shutdown.
+ detected: an interrupted dpkg run, or packages that an earlier run left
+ unpacked but not configured. This defaults to true to ensure that updates
+ get installed even when the system got interrupted during a previous run
+ or stopped at a conffile prompt. The local version of a modified conffile
+ is kept. It is not done with `--dry-run` or `--download-only`, nor while
+ another package manager holds the dpkg frontend lock. With
+ `InstallOnShutdown` it is left to the run at shutdown.
 
 * `Unattended-Upgrade::MinimalSteps` - boolean (default:True)
  

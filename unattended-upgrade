@@ -57,6 +57,7 @@ import subprocess
 import sys
 import syslog
 import tarfile
+import tempfile
 
 from collections import defaultdict, namedtuple
 from datetime import date
@@ -921,10 +922,30 @@ def is_dpkg_journal_dirty() -> bool:
     return False
 
 
+def has_unpacked_packages() -> bool:
+    """
+    Return True if an earlier dpkg run left packages unpacked, e.g. because
+    of a conffile prompt. apt tries to configure them at the end of each
+    dpkg run, so the prompt would fail every upgrade step.
+
+    Not for half-configured packages: their conffiles are already done, it
+    is the postinst that failed, and apt runs it again anyway.
+    """
+    try:
+        with open(apt_pkg.config.find_file("Dir::State::status")) as f:
+            return any(section.get("Status", "").endswith(" unpacked")
+                       for section in apt_pkg.TagFile(f))
+    except SystemError as e:
+        # reported when the cache is opened
+        logging.debug("Can not read the dpkg status: %s", e)
+        return False
+
+
 def fix_interrupted_dpkg(options: Options, install_on_shutdown: bool) -> None:
     """
-    Run "dpkg --configure -a" on a dirty dpkg journal, this has to happen
-    before apt_pkg.pkgsystem_lock() as apt refuses to lock in that case
+    Run "dpkg --configure -a" on a dirty dpkg journal or with unpacked
+    packages, this has to happen before apt_pkg.pkgsystem_lock() as apt
+    refuses to lock with a dirty journal
     """
     if options.dry_run or options.download_only:
         logging.debug("Unclean dpkg state, but not trying to correct it "
@@ -947,13 +968,17 @@ def fix_interrupted_dpkg(options: Options, install_on_shutdown: bool) -> None:
     env = os.environ.copy()
     env["DPKG_FRONTEND_LOCKED"] = "1"
     try:
-        output = subprocess.check_output(
-            ["dpkg", "--force-confold", "--configure", "-a"],
-            env=env,
-            stderr=subprocess.STDOUT,
-            universal_newlines=True)
-    except subprocess.CalledProcessError as e:
-        output = e.output
+        # wait for dpkg only, like apt: with a pipe for the output a daemon
+        # started by a maintainer script would keep it open and block us
+        with tempfile.TemporaryFile() as f:
+            subprocess.run(
+                ["dpkg", "--force-confold", "--configure", "-a"],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=f,
+                stderr=subprocess.STDOUT)
+            f.seek(0)
+            output = f.read().decode("utf-8", "replace")
     finally:
         os.close(lockfd)
     logging.warning(_("dpkg --configure -a output:\n%s"), output)
@@ -3018,12 +3043,12 @@ def run(options: Options,
         and apt_pkg.config.find_b(
             "Unattended-Upgrade::InstallOnShutdown", False))
 
-    # check if the journal is dirty and if so, take emergency action
-    # the alternative is to leave the system potentially insecure until
-    # the user comes in and fixes
-    if is_dpkg_journal_dirty() and \
-       apt_pkg.config.find_b("Unattended-Upgrade::AutoFixInterruptedDpkg",
-                             True):
+    # check if the journal is dirty or if there are unpacked packages
+    # and if so, take emergency action, the alternative is to leave the
+    # system potentially insecure until the user comes in and fixes
+    if apt_pkg.config.find_b("Unattended-Upgrade::AutoFixInterruptedDpkg",
+                             True) and \
+       (is_dpkg_journal_dirty() or has_unpacked_packages()):
         fix_interrupted_dpkg(options, install_on_shutdown)
 
     # check and get lock

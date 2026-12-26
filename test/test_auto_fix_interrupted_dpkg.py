@@ -65,6 +65,7 @@ Unattended-Upgrade::Skip-Updates-On-Metered-Connections "false";
         with open(self.journal, "w"):
             pass
         self.dpkg_calls = []
+        self.dpkg_output = b"Setting up test-package (1.0) ...\n"
 
     def frontend_lock_is_free(self):
         return subprocess.call(
@@ -72,12 +73,15 @@ Unattended-Upgrade::Skip-Updates-On-Metered-Connections "false";
 
     def fake_dpkg(self, cmd, *args, **kwargs):
         if cmd[0] != "dpkg":
-            return self.check_output(cmd, *args, **kwargs)
+            return self.subprocess_run(cmd, *args, **kwargs)
         self.dpkg_calls.append(
             (cmd, kwargs.get("env", {}).get("DPKG_FRONTEND_LOCKED"),
              self.frontend_lock_is_free()))
-        os.unlink(self.journal)
-        return "Setting up test-package (1.0) ...\n"
+        if os.path.exists(self.journal):
+            os.unlink(self.journal)
+        self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+        kwargs["stdout"].write(self.dpkg_output)
+        return subprocess.CompletedProcess(cmd, 0)
 
     def run_main_with_real_locks(self, options):
         # use the real dpkg locks of the fake root, like on a real system;
@@ -116,8 +120,8 @@ Unattended-Upgrade::Skip-Updates-On-Metered-Connections "false";
         options = MockOptions()
         options.dry_run = dry_run
         options.download_only = download_only
-        self.check_output = subprocess.check_output
-        with patch.object(unattended_upgrade.subprocess, "check_output",
+        self.subprocess_run = subprocess.run
+        with patch.object(unattended_upgrade.subprocess, "run",
                           side_effect=self.fake_dpkg):
             self.ret = self.run_main_with_real_locks(options)
         with open(self.log) as fp:
@@ -207,6 +211,58 @@ Unattended-Upgrade::Skip-Updates-On-Metered-Connections "false";
         self.assertNotIn("Unclean dpkg state detected", log)
         self.assertIn("Packages that were upgraded: test-package", log)
         self.assertEqual(self.ret, 0)
+
+    def add_package(self, name, status):
+        if os.path.exists(self.journal):
+            os.unlink(self.journal)
+        with open(os.path.join(self.rootdir, "var", "lib", "dpkg", "status"),
+                  "a") as fp:
+            fp.write("""
+Package: %s
+Status: install ok %s
+Architecture: all
+Version: 1.0
+""" % (name, status))
+
+    def test_unpacked_package_fixed(self):
+        self.add_package("left-behind", "unpacked")
+        log = self.run_uu()
+        self.assertEqual(self.dpkg_calls, [
+            (["dpkg", "--force-confold", "--configure", "-a"], "1", False)])
+        self.assertIn("Unclean dpkg state detected, trying to correct", log)
+        self.assertIn("Packages that were upgraded: test-package", log)
+        self.assertEqual(self.ret, 0)
+
+    def test_output_not_utf8(self):
+        self.dpkg_output = b"Setting up caff\xe8 (1.0) ...\n"
+        log = self.run_uu()
+        self.assertIn("Setting up caff\ufffd (1.0) ...", log)
+        self.assertIn("Packages that were upgraded: test-package", log)
+        self.assertEqual(self.ret, 0)
+
+    def test_other_package_states(self):
+        # these do not need the fix, or it would not help: half-configured
+        # means a failed postinst, which apt runs again anyway
+        for status in ("installed", "half-configured", "triggers-pending",
+                       "config-files"):
+            self.add_package("pkg-" + status, status)
+        log = self.run_uu()
+        self.assertEqual(self.dpkg_calls, [])
+        self.assertNotIn("Unclean dpkg state detected", log)
+
+    def test_unpacked_package_dry_run(self):
+        self.add_package("left-behind", "unpacked")
+        log = self.run_uu(dry_run=True)
+        self.assertEqual(self.dpkg_calls, [])
+        self.assertNotIn("Unclean dpkg state detected", log)
+
+    def test_unpacked_package_auto_fix_disabled(self):
+        self.add_package("left-behind", "unpacked")
+        with open(self.apt_conf, "a") as fp:
+            fp.write('Unattended-Upgrade::AutoFixInterruptedDpkg "false";\n')
+        log = self.run_uu()
+        self.assertEqual(self.dpkg_calls, [])
+        self.assertNotIn("Unclean dpkg state detected", log)
 
 
 if __name__ == "__main__":
